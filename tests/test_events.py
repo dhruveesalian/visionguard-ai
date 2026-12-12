@@ -140,3 +140,41 @@ def test_manual_incident_creation() -> None:
     assert ev.event_type == EVENT_MANUAL_INCIDENT
     assert ev.severity == "high"
     assert ev.supporting_metadata["source"] == "operator_manual"
+
+def test_polygon_zone_temporary_tracking_loss_does_not_duplicate_event():
+    zone = RestrictedZoneConfig(
+        zone_id="z1",
+        name="Loading Bay",
+        polygon=[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]],
+    )
+
+    monitor = RestrictedZoneMonitor(
+        zones=[zone],
+        exit_cooldown_seconds=3.0,
+        missing_grace_frames=3,
+    )
+
+    person = TrackedObject(
+        track_id=7,
+        class_id=0,
+        class_name="person",
+        confidence=0.9,
+        x1=630,
+        y1=100,
+        x2=670,
+        y2=200,
+    )
+
+    # Initial entry.
+    events = monitor.update([person], 1000, 500, 1.0)
+    assert len(events) == 1
+
+    # Temporary disappearance: fewer than 3 frames.
+    monitor.update([], 1000, 500, 2.0)
+    monitor.update([], 1000, 500, 3.0)
+
+    # Same track reappears inside.
+    events = monitor.update([person], 1000, 500, 4.0)
+
+    assert len(events) == 0
+    assert len(monitor.events) == 1

@@ -194,30 +194,35 @@ class ZoneEntryEvent:
 
 
 
+
 class RestrictedZoneMonitor:
     """
-    Polygon-based zone monitoring with exit-based re-entry cooldown.
+    Polygon-based zone monitoring with:
+    - Missing-track grace period.
+    - Confirmed exits.
+    - Exit-based re-entry cooldown.
     """
 
     def __init__(
         self,
         zones,
-        exit_cooldown_seconds: float = 3.0
+        exit_cooldown_seconds: float = 3.0,
+        missing_grace_frames: int = 15,
     ):
         if exit_cooldown_seconds < 0:
             raise ValueError("exit_cooldown_seconds cannot be negative")
 
+        if missing_grace_frames < 1:
+            raise ValueError("missing_grace_frames must be at least 1")
+
         self.zones = zones
         self.exit_cooldown_seconds = float(exit_cooldown_seconds)
+        self.missing_grace_frames = int(missing_grace_frames)
 
-        # Tracks currently inside each polygon.
         self.inside_entries = set()
-
-        # Time when each tracked object last exited a zone.
         self.last_exit_timestamps = {}
-
-        # Last emitted event timestamps.
         self.last_event_timestamps = {}
+        self.missing_streaks = {}
 
         self.events: List[ZoneEntryEvent] = []
 
@@ -266,83 +271,102 @@ class RestrictedZoneMonitor:
         tracked_objects,
         frame_width: int,
         frame_height: int,
-        timestamp: float
+        timestamp: float,
     ) -> List[ZoneEntryEvent]:
 
         if frame_width <= 0 or frame_height <= 0:
             raise ValueError("Frame dimensions must be positive")
 
         current_inside = set()
+        observed_entries = set()
         new_events = []
 
         for obj in tracked_objects:
-
             track_id = int(obj.track_id)
 
             position = (
                 float((obj.x1 + obj.x2) / 2),
-                float(obj.y2)
+                float(obj.y2),
             )
 
             for zone in self.zones:
-
                 if not getattr(zone, "enabled", True):
                     continue
+
+                entry_key = (zone.zone_id, track_id)
+                observed_entries.add(entry_key)
 
                 pixel_polygon = [
                     (
                         float(point[0]) * frame_width,
-                        float(point[1]) * frame_height
+                        float(point[1]) * frame_height,
                     )
                     for point in zone.polygon
                 ]
 
-                entry_key = (zone.zone_id, track_id)
-
                 is_inside = self._point_inside_polygon(
                     position,
-                    pixel_polygon
+                    pixel_polygon,
                 )
 
-                if not is_inside:
-                    continue
+                if is_inside:
+                    current_inside.add(entry_key)
+                    self.missing_streaks[entry_key] = 0
 
-                current_inside.add(entry_key)
+                    # Already active: never emit duplicate entry events.
+                    if entry_key in self.inside_entries:
+                        continue
 
-                # Already inside: do not generate duplicate events.
-                if entry_key in self.inside_entries:
-                    continue
+                    last_exit = self.last_exit_timestamps.get(entry_key)
 
-                # Cooldown is measured from the last confirmed exit.
-                last_exit = self.last_exit_timestamps.get(entry_key)
+                    if (
+                        last_exit is not None
+                        and float(timestamp) - last_exit
+                        < self.exit_cooldown_seconds
+                    ):
+                        continue
 
-                if (
-                    last_exit is not None
-                    and float(timestamp) - last_exit
-                    < self.exit_cooldown_seconds
-                ):
-                    continue
+                    event = ZoneEntryEvent(
+                        zone_id=zone.zone_id,
+                        zone_name=zone.name,
+                        track_id=track_id,
+                        class_name=str(obj.class_name),
+                        timestamp=float(timestamp),
+                        position=position,
+                    )
 
-                event = ZoneEntryEvent(
-                    zone_id=zone.zone_id,
-                    zone_name=zone.name,
-                    track_id=track_id,
-                    class_name=str(obj.class_name),
-                    timestamp=float(timestamp),
-                    position=position
-                )
+                    new_events.append(event)
+                    self.events.append(event)
+                    self.last_event_timestamps[entry_key] = float(timestamp)
 
-                new_events.append(event)
-                self.events.append(event)
-                self.last_event_timestamps[entry_key] = float(timestamp)
+                else:
+                    # A visible outside detection confirms the track
+                    # is outside immediately.
+                    self.missing_streaks[entry_key] = 0
 
-        # Record exits when a previously inside track is no longer inside.
-        exited_entries = self.inside_entries - current_inside
+        # Preserve previous inside entries during temporary tracking loss.
+        for entry_key in list(self.inside_entries):
+            if entry_key in current_inside:
+                continue
 
-        for entry_key in exited_entries:
-            self.last_exit_timestamps[entry_key] = float(timestamp)
+            if entry_key in observed_entries:
+                # The object was detected outside the polygon.
+                self.inside_entries.discard(entry_key)
+                self.missing_streaks.pop(entry_key, None)
+                self.last_exit_timestamps[entry_key] = float(timestamp)
+                continue
 
-        self.inside_entries = current_inside
+            # The object was not detected at all.
+            self.missing_streaks[entry_key] = (
+                self.missing_streaks.get(entry_key, 0) + 1
+            )
+
+            if self.missing_streaks[entry_key] >= self.missing_grace_frames:
+                self.inside_entries.discard(entry_key)
+                self.missing_streaks.pop(entry_key, None)
+                self.last_exit_timestamps[entry_key] = float(timestamp)
+
+        self.inside_entries.update(current_inside)
 
         return new_events
 
@@ -352,7 +376,6 @@ class RestrictedZoneMonitor:
         frame_height, frame_width = frame.shape[:2]
 
         for zone in self.zones:
-
             if not getattr(zone, "enabled", True):
                 continue
 
@@ -360,11 +383,11 @@ class RestrictedZoneMonitor:
                 [
                     [
                         int(point[0] * frame_width),
-                        int(point[1] * frame_height)
+                        int(point[1] * frame_height),
                     ]
                     for point in zone.polygon
                 ],
-                dtype=np.int32
+                dtype=np.int32,
             )
 
             if len(points) < 3:
@@ -375,7 +398,7 @@ class RestrictedZoneMonitor:
                 [points],
                 isClosed=True,
                 color=(0, 0, 255),
-                thickness=2
+                thickness=2,
             )
 
             label_x = int(points[0][0])
@@ -389,8 +412,7 @@ class RestrictedZoneMonitor:
                 0.6,
                 (0, 0, 255),
                 2,
-                cv2.LINE_AA
+                cv2.LINE_AA,
             )
 
         return frame
-
