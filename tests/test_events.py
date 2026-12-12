@@ -178,3 +178,41 @@ def test_polygon_zone_temporary_tracking_loss_does_not_duplicate_event():
 
     assert len(events) == 0
     assert len(monitor.events) == 1
+
+def test_polygon_zone_entry_resets_after_tracking_loss_grace_expires():
+    zone = RestrictedZoneConfig(
+        zone_id="z1",
+        name="Loading Bay",
+        polygon=[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]],
+    )
+
+    monitor = RestrictedZoneMonitor(
+        zones=[zone],
+        exit_cooldown_seconds=3.0,
+        missing_grace_frames=3,
+    )
+
+    person = TrackedObject(
+        track_id=7,
+        class_id=0,
+        class_name="person",
+        confidence=0.9,
+        x1=630,
+        y1=100,
+        x2=670,
+        y2=200,
+    )
+
+    # Initial entry.
+    events = monitor.update([person], 1000, 500, 1.0)
+    assert len(events) == 1
+
+    # Disappearance reaches the 3-frame grace limit.
+    monitor.update([], 1000, 500, 2.0)
+    monitor.update([], 1000, 500, 3.0)
+    monitor.update([], 1000, 500, 4.0)
+
+    # Re-entry after the exit cooldown has expired.
+    events = monitor.update([person], 1000, 500, 8.0)
+    assert len(events) == 1
+    assert len(monitor.events) == 2    
