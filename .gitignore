@@ -75,3 +75,8 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local YOLO experiment outputs and sample files
+runs/
+bus.jpg
+sample_videos/

@@ -1,20 +1,189 @@
-"""Configurable polygon-based restricted-zone monitoring module."""
 
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
-
+"""Zone monitoring for rectangular and polygon-based restricted areas."""
 import cv2
 import numpy as np
+from dataclasses import dataclass
+from datetime import datetime
+from typing import List, Tuple
 
-from src.config import RestrictedZoneConfig
-from src.tracker import TrackedObject
+
+# ============================================================
+# RECTANGULAR ZONE MONITOR
+# ============================================================
+
+@dataclass
+class RestrictedZone:
+    name: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
 
 
-@dataclass(slots=True)
+@dataclass
+class ZoneAlert:
+    zone_name: str
+    track_id: int
+    timestamp: str
+    message: str
+
+
+class ZoneMonitor:
+    """Rectangle-based monitoring with entry confirmation and tracking grace."""
+
+    def __init__(
+        self,
+        zones: List[RestrictedZone],
+        confirmation_frames: int = 3,
+        exit_confirmation_frames: int = 3,
+        missing_grace_frames: int = 15
+    ):
+        if confirmation_frames < 1:
+            raise ValueError("confirmation_frames must be at least 1")
+
+        if exit_confirmation_frames < 1:
+            raise ValueError("exit_confirmation_frames must be at least 1")
+
+        if missing_grace_frames < 1:
+            raise ValueError("missing_grace_frames must be at least 1")
+
+        self.zones = zones
+        self.confirmation_frames = confirmation_frames
+        self.exit_confirmation_frames = exit_confirmation_frames
+        self.missing_grace_frames = missing_grace_frames
+
+        self.inside_streaks = {}
+        self.active_entries = set()
+        self.outside_streaks = {}
+        self.missing_streaks = {}
+        self.alerts: List[ZoneAlert] = []
+
+    @staticmethod
+    def _point_inside_zone(
+        point: Tuple[int, int],
+        zone: RestrictedZone
+    ) -> bool:
+        x, y = point
+
+        return (
+            zone.x1 <= x <= zone.x2
+            and zone.y1 <= y <= zone.y2
+        )
+
+    def update(self, tracked_objects):
+
+        observed_entries = set()
+        new_alerts = []
+
+        for obj in tracked_objects:
+            track_id = int(obj.track_id)
+
+            # Bottom-center of the bounding box.
+            center = (
+                int((obj.x1 + obj.x2) / 2),
+                int(obj.y2)
+            )
+
+            for zone in self.zones:
+                entry_key = (zone.name, track_id)
+                observed_entries.add(entry_key)
+
+                is_inside = self._point_inside_zone(center, zone)
+
+                if is_inside:
+                    self.outside_streaks[entry_key] = 0
+                    self.missing_streaks[entry_key] = 0
+
+                    self.inside_streaks[entry_key] = (
+                        self.inside_streaks.get(entry_key, 0) + 1
+                    )
+
+                    if (
+                        self.inside_streaks[entry_key]
+                        >= self.confirmation_frames
+                        and entry_key not in self.active_entries
+                    ):
+                        self.active_entries.add(entry_key)
+
+                        alert = ZoneAlert(
+                            zone_name=zone.name,
+                            track_id=track_id,
+                            timestamp=datetime.now().isoformat(
+                                timespec="seconds"
+                            ),
+                            message=(
+                                f"Person with track ID {track_id} "
+                                f"entered {zone.name}"
+                            )
+                        )
+
+                        self.alerts.append(alert)
+                        new_alerts.append(alert)
+
+                else:
+                    # A visible outside detection cancels pending entry.
+                    self.inside_streaks.pop(entry_key, None)
+                    self.missing_streaks[entry_key] = 0
+
+                    if entry_key in self.active_entries:
+                        self.outside_streaks[entry_key] = (
+                            self.outside_streaks.get(entry_key, 0) + 1
+                        )
+
+                        if (
+                            self.outside_streaks[entry_key]
+                            >= self.exit_confirmation_frames
+                        ):
+                            self.active_entries.discard(entry_key)
+                            self.outside_streaks.pop(entry_key, None)
+                            self.missing_streaks.pop(entry_key, None)
+                            self.inside_streaks.pop(entry_key, None)
+                    else:
+                        self.outside_streaks.pop(entry_key, None)
+
+        # Preserve active entries during short tracking interruptions.
+        for entry_key in list(self.active_entries):
+            if entry_key not in observed_entries:
+                self.missing_streaks[entry_key] = (
+                    self.missing_streaks.get(entry_key, 0) + 1
+                )
+
+                if (
+                    self.missing_streaks[entry_key]
+                    >= self.missing_grace_frames
+                ):
+                    self.active_entries.discard(entry_key)
+                    self.missing_streaks.pop(entry_key, None)
+                    self.outside_streaks.pop(entry_key, None)
+                    self.inside_streaks.pop(entry_key, None)
+
+        # Pending, unconfirmed entries do not survive missing detections.
+        for entry_key in list(self.inside_streaks):
+            if (
+                entry_key not in observed_entries
+                and entry_key not in self.active_entries
+            ):
+                self.inside_streaks.pop(entry_key, None)
+
+        return new_alerts
+
+    def get_zone_counts(self):
+
+        counts = {zone.name: 0 for zone in self.zones}
+
+        for zone_name, track_id in self.active_entries:
+            counts[zone_name] += 1
+
+        return counts
+
+
+# ============================================================
+# POLYGON ZONE MONITOR
+# ============================================================
+
+@dataclass
 class ZoneEntryEvent:
-    """Represents a validated restricted-zone entry event."""
+    """Structured polygon-zone entry event for the incident engine."""
 
     zone_id: str
     zone_name: str
@@ -24,176 +193,204 @@ class ZoneEntryEvent:
     position: Tuple[float, float]
 
 
-@dataclass
-class _ZoneTrackPresence:
-    inside: bool = False
-    last_inside_ts: Optional[float] = None
-    last_exited_ts: Optional[float] = None
-    last_entry_emitted_ts: Optional[float] = None
-
 
 class RestrictedZoneMonitor:
-    """Monitors tracked objects against configured polygon boundaries with re-entry cooldown."""
+    """
+    Polygon-based zone monitoring with exit-based re-entry cooldown.
+    """
 
     def __init__(
         self,
-        zones: Optional[Sequence[RestrictedZoneConfig]] = None,
-        exit_cooldown_seconds: float = 5.0,
-        monitored_classes: Optional[Sequence[str]] = None,
-    ) -> None:
-        self.zones: List[RestrictedZoneConfig] = list(zones or [])
-        self.exit_cooldown_seconds: float = float(exit_cooldown_seconds)
-        self.monitored_classes: Set[str] = {
-            c.strip().lower() for c in (monitored_classes or ["person"]) if c.strip()
-        }
-        # Keyed by (zone_id, track_id)
-        self._presence: Dict[Tuple[str, int], _ZoneTrackPresence] = {}
-        self.active_breaches: Dict[str, Set[int]] = {}
+        zones,
+        exit_cooldown_seconds: float = 3.0
+    ):
+        if exit_cooldown_seconds < 0:
+            raise ValueError("exit_cooldown_seconds cannot be negative")
 
-    def reset(self) -> None:
-        """Reset presence state for a new video session."""
-        self._presence.clear()
-        self.active_breaches.clear()
+        self.zones = zones
+        self.exit_cooldown_seconds = float(exit_cooldown_seconds)
 
-    @staticmethod
-    def resolve_polygon_pixels(
-        polygon: Sequence[Sequence[float]], frame_width: int, frame_height: int
-    ) -> np.ndarray:
-        """Convert normalized [0..1] or pixel polygon coordinates to int32 pixel array."""
-        pts = np.asarray(polygon, dtype=np.float64)
-        if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3:
-            raise ValueError("Polygon must be an Nx2 sequence with at least 3 vertices.")
+        # Tracks currently inside each polygon.
+        self.inside_entries = set()
 
-        is_normalized = bool(np.all(pts >= 0.0) and np.all(pts <= 1.0))
-        if is_normalized:
-            scaled = np.column_stack([pts[:, 0] * frame_width, pts[:, 1] * frame_height])
-        else:
-            scaled = pts.copy()
+        # Time when each tracked object last exited a zone.
+        self.last_exit_timestamps = {}
 
-        scaled[:, 0] = np.clip(scaled[:, 0], 0, max(0, frame_width - 1))
-        scaled[:, 1] = np.clip(scaled[:, 1], 0, max(0, frame_height - 1))
-        return np.round(scaled).astype(np.int32)
+        # Last emitted event timestamps.
+        self.last_event_timestamps = {}
+
+        self.events: List[ZoneEntryEvent] = []
 
     @staticmethod
-    def point_in_polygon(point: Tuple[float, float], polygon_pixels: np.ndarray) -> bool:
-        """Return True if point (x, y) lies inside or on the polygon boundary."""
-        poly = polygon_pixels.reshape((-1, 1, 2))
-        result = cv2.pointPolygonTest(poly, (float(point[0]), float(point[1])), False)
-        return result >= 0.0
+    def _point_inside_polygon(point, polygon):
+        """Ray-casting point-in-polygon test."""
+
+        x, y = point
+        inside = False
+
+        if len(polygon) < 3:
+            return False
+
+        j = len(polygon) - 1
+
+        for i in range(len(polygon)):
+            xi, yi = polygon[i]
+            xj, yj = polygon[j]
+
+            cross = (
+                (x - xi) * (yj - yi)
+                - (y - yi) * (xj - xi)
+            )
+
+            if (
+                abs(cross) < 1e-9
+                and min(xi, xj) <= x <= max(xi, xj)
+                and min(yi, yj) <= y <= max(yi, yj)
+            ):
+                return True
+
+            intersects = (
+                (yi > y) != (yj > y)
+                and x < (xj - xi) * (y - yi) / (yj - yi) + xi
+            )
+
+            if intersects:
+                inside = not inside
+
+            j = i
+
+        return inside
 
     def update(
         self,
-        tracked_objects: Iterable[TrackedObject],
+        tracked_objects,
         frame_width: int,
         frame_height: int,
-        timestamp: float,
+        timestamp: float
     ) -> List[ZoneEntryEvent]:
-        """Check all tracked objects against enabled zones and emit entry events cleanly."""
-        entries: List[ZoneEntryEvent] = []
-        objs = list(tracked_objects)
-        enabled_zones = [z for z in self.zones if z.enabled]
-        if not enabled_zones:
-            self.active_breaches.clear()
-            return entries
 
-        for zone in enabled_zones:
-            poly_px = self.resolve_polygon_pixels(zone.polygon, frame_width, frame_height)
-            breaching_ids: Set[int] = set()
-            seen_ids_this_frame: Set[int] = set()
+        if frame_width <= 0 or frame_height <= 0:
+            raise ValueError("Frame dimensions must be positive")
 
-            for obj in objs:
-                if obj.class_name.lower() not in self.monitored_classes:
+        current_inside = set()
+        new_events = []
+
+        for obj in tracked_objects:
+
+            track_id = int(obj.track_id)
+
+            position = (
+                float((obj.x1 + obj.x2) / 2),
+                float(obj.y2)
+            )
+
+            for zone in self.zones:
+
+                if not getattr(zone, "enabled", True):
                     continue
-                seen_ids_this_frame.add(obj.track_id)
-                rep_point = obj.foot_point
-                is_inside = self.point_in_polygon(rep_point, poly_px)
-                key = (zone.zone_id, obj.track_id)
-                state = self._presence.setdefault(key, _ZoneTrackPresence())
 
-                if is_inside:
-                    breaching_ids.add(obj.track_id)
-                    was_inside = state.inside
-                    state.inside = True
-                    state.last_inside_ts = timestamp
+                pixel_polygon = [
+                    (
+                        float(point[0]) * frame_width,
+                        float(point[1]) * frame_height
+                    )
+                    for point in zone.polygon
+                ]
 
-                    # Emit entry only on transition from outside -> inside AND respecting exit cooldown
-                    if not was_inside:
-                        exit_elapsed = (
-                            (timestamp - state.last_exited_ts)
-                            if state.last_exited_ts is not None
-                            else float("inf")
-                        )
-                        if exit_elapsed >= self.exit_cooldown_seconds:
-                            state.last_entry_emitted_ts = timestamp
-                            entries.append(
-                                ZoneEntryEvent(
-                                    zone_id=zone.zone_id,
-                                    zone_name=zone.name,
-                                    track_id=obj.track_id,
-                                    class_name=obj.class_name,
-                                    timestamp=timestamp,
-                                    position=rep_point,
-                                )
-                            )
-                else:
-                    if state.inside:
-                        state.inside = False
-                        state.last_exited_ts = timestamp
+                entry_key = (zone.zone_id, track_id)
 
-            # Handle tracks that disappeared from the frame while previously marked inside
-            for (zid, tid), state in self._presence.items():
-                if zid == zone.zone_id and tid not in seen_ids_this_frame and state.inside:
-                    state.inside = False
-                    state.last_exited_ts = timestamp
+                is_inside = self._point_inside_polygon(
+                    position,
+                    pixel_polygon
+                )
 
-            self.active_breaches[zone.zone_id] = breaching_ids
+                if not is_inside:
+                    continue
 
-        return entries
+                current_inside.add(entry_key)
 
-    def draw_zones(self, frame: np.ndarray) -> np.ndarray:
-        """Render restricted-zone polygons and breach status onto a copy of frame."""
-        annotated = frame.copy()
-        h, w = annotated.shape[:2]
-        overlay = annotated.copy()
+                # Already inside: do not generate duplicate events.
+                if entry_key in self.inside_entries:
+                    continue
+
+                # Cooldown is measured from the last confirmed exit.
+                last_exit = self.last_exit_timestamps.get(entry_key)
+
+                if (
+                    last_exit is not None
+                    and float(timestamp) - last_exit
+                    < self.exit_cooldown_seconds
+                ):
+                    continue
+
+                event = ZoneEntryEvent(
+                    zone_id=zone.zone_id,
+                    zone_name=zone.name,
+                    track_id=track_id,
+                    class_name=str(obj.class_name),
+                    timestamp=float(timestamp),
+                    position=position
+                )
+
+                new_events.append(event)
+                self.events.append(event)
+                self.last_event_timestamps[entry_key] = float(timestamp)
+
+        # Record exits when a previously inside track is no longer inside.
+        exited_entries = self.inside_entries - current_inside
+
+        for entry_key in exited_entries:
+            self.last_exit_timestamps[entry_key] = float(timestamp)
+
+        self.inside_entries = current_inside
+
+        return new_events
+
+    def draw_zones(self, frame):
+        """Draw configured restricted polygons on a video frame."""
+
+        frame_height, frame_width = frame.shape[:2]
 
         for zone in self.zones:
-            if not zone.enabled:
+
+            if not getattr(zone, "enabled", True):
                 continue
-            poly_px = self.resolve_polygon_pixels(zone.polygon, w, h)
-            breachers = self.active_breaches.get(zone.zone_id, set())
-            is_breached = len(breachers) > 0
 
-            # BGR colors: critical red (#EF4444 -> 68,68,239) or warning amber (#F59E0B -> 11,158,245)
-            border_color = (68, 68, 239) if is_breached else (11, 158, 245)
-            cv2.fillPoly(overlay, [poly_px], border_color)
-            cv2.polylines(annotated, [poly_px], isClosed=True, color=border_color, thickness=2, lineType=cv2.LINE_AA)
+            points = np.array(
+                [
+                    [
+                        int(point[0] * frame_width),
+                        int(point[1] * frame_height)
+                    ]
+                    for point in zone.polygon
+                ],
+                dtype=np.int32
+            )
 
-            label_x = int(poly_px[0][0])
-            label_y = max(24, int(poly_px[0][1]) - 8)
-            status_text = (
-                f"{zone.name} [ALERT: {len(breachers)} inside]"
-                if is_breached
-                else f"{zone.name} [MONITORED]"
+            if len(points) < 3:
+                continue
+
+            cv2.polylines(
+                frame,
+                [points],
+                isClosed=True,
+                color=(0, 0, 255),
+                thickness=2
             )
-            (tw, th), baseline = cv2.getTextSize(status_text, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
-            label_x = max(4, min(label_x, w - tw - 12))
-            cv2.rectangle(
-                annotated,
-                (label_x, label_y - th - 6),
-                (label_x + tw + 10, label_y + baseline + 2),
-                (11, 16, 32),
-                -1,
-            )
+
+            label_x = int(points[0][0])
+            label_y = max(25, int(points[0][1]) - 10)
+
             cv2.putText(
-                annotated,
-                status_text,
-                (label_x + 5, label_y),
+                frame,
+                zone.name,
+                (label_x, label_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.50,
-                border_color,
-                1,
-                cv2.LINE_AA,
+                0.6,
+                (0, 0, 255),
+                2,
+                cv2.LINE_AA
             )
 
-        cv2.addWeighted(overlay, 0.16, annotated, 0.84, 0, dst=annotated)
-        return annotated
+        return frame
+
