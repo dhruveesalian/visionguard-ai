@@ -62,7 +62,16 @@ class VideoSession(Base):
         passive_deletes=True,
         uselist=False,
     )
-
+    correlated_incidents: Mapped[List["CorrelatedIncidentRecord"]] = relationship(
+        back_populates="video_session",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    risk_assessments: Mapped[List["RiskAssessmentRecord"]] = relationship(
+        back_populates="video_session",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 class Detection(Base):
     """Stores per-frame object detection and ByteTrack tracking output."""
@@ -139,3 +148,99 @@ class AnalysisMetrics(Base):
     movement_summary: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
 
     video_session: Mapped["VideoSession"] = relationship(back_populates="metrics")
+
+class CorrelatedIncidentRecord(Base):
+    """Stores groups of related incident events."""
+
+    __tablename__ = "correlated_incidents"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+
+    video_session_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("video_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    tracking_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, index=True
+    )
+
+    start_timestamp: Mapped[float] = mapped_column(Float, nullable=False)
+    end_timestamp: Mapped[float] = mapped_column(Float, nullable=False)
+
+    event_ids: Mapped[List[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+
+    event_types: Mapped[List[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    video_session: Mapped["VideoSession"] = relationship(
+        back_populates="correlated_incidents"
+    )
+
+
+class RiskAssessmentRecord(Base):
+    """Stores explainable incident risk assessments."""
+
+    __tablename__ = "risk_assessments"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+
+    video_session_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("video_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    source_type: Mapped[str] = mapped_column(
+        String(32), nullable=False
+    )
+
+    source_id: Mapped[str] = mapped_column(
+        String(36), nullable=False, index=True
+    )
+
+    risk_score: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    risk_level: Mapped[str] = mapped_column(
+        String(16), nullable=False, index=True
+    )
+
+    contributing_factors: Mapped[List[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+
+    event_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    event_types: Mapped[List[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+
+    tracking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True
+    )
+
+    reference_timestamp: Mapped[float] = mapped_column(
+        Float, nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    video_session: Mapped["VideoSession"] = relationship(
+        back_populates="risk_assessments"
+    )

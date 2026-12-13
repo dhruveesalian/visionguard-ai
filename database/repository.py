@@ -8,8 +8,14 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from database.models import AnalysisMetrics, Detection, IncidentEvent, VideoSession
-
+from database.models import (
+    AnalysisMetrics,
+    CorrelatedIncidentRecord,
+    Detection,
+    IncidentEvent,
+    RiskAssessmentRecord,
+    VideoSession,
+)
 
 class VisionGuardRepository:
     """Clean data-access layer over SQLAlchemy ORM models."""
@@ -91,10 +97,28 @@ class VisionGuardRepository:
 
     @staticmethod
     def clear_session_results(db: Session, video_id: int) -> None:
-        """Delete previous detections, events, and metrics before re-running analysis."""
-        db.query(Detection).filter(Detection.video_session_id == video_id).delete()
-        db.query(IncidentEvent).filter(IncidentEvent.video_session_id == video_id).delete()
-        db.query(AnalysisMetrics).filter(AnalysisMetrics.video_session_id == video_id).delete()
+        """Delete previous analysis results before re-running analysis."""
+
+        db.query(RiskAssessmentRecord).filter(
+            RiskAssessmentRecord.video_session_id == video_id
+        ).delete(synchronize_session=False)
+
+        db.query(CorrelatedIncidentRecord).filter(
+            CorrelatedIncidentRecord.video_session_id == video_id
+        ).delete(synchronize_session=False)
+
+        db.query(Detection).filter(
+            Detection.video_session_id == video_id
+        ).delete(synchronize_session=False)
+
+        db.query(IncidentEvent).filter(
+            IncidentEvent.video_session_id == video_id
+        ).delete(synchronize_session=False)
+
+        db.query(AnalysisMetrics).filter(
+            AnalysisMetrics.video_session_id == video_id
+        ).delete(synchronize_session=False)
+
         db.commit()
 
     @staticmethod
@@ -196,11 +220,129 @@ class VisionGuardRepository:
             stmt = stmt.where(IncidentEvent.description.ilike(pattern))
         stmt = stmt.limit(limit)
         return list(db.scalars(stmt).all())
-
+    
     @staticmethod
     def get_event(db: Session, event_id: str) -> Optional[IncidentEvent]:
         return db.get(IncidentEvent, str(event_id))
+    
+    @staticmethod
+    def create_correlated_incidents(
+        db: Session,
+        video_id: int,
+        incidents: Iterable[Any],
+    ) -> List[CorrelatedIncidentRecord]:
 
+        created = []
+
+        for incident in incidents:
+            model = CorrelatedIncidentRecord(
+                id=str(incident.correlation_id),
+                video_session_id=int(video_id),
+                tracking_id=int(incident.tracking_id),
+                start_timestamp=float(incident.start_timestamp),
+                end_timestamp=float(incident.end_timestamp),
+                event_ids=[
+                    str(event.event_id) for event in incident.events
+                ],
+                event_types=list(incident.event_types),
+            )
+            db.add(model)
+            created.append(model)
+
+        if created:
+            db.commit()
+
+        return created
+
+    @staticmethod
+    def create_risk_assessments(
+        db: Session,
+        video_id: int,
+        assessments: Iterable[Any],
+        source_type: str,
+        reference_timestamp: float,
+    ) -> List[RiskAssessmentRecord]:
+
+        if source_type not in {"event", "correlated_incident"}:
+            raise ValueError("Invalid risk assessment source_type.")
+
+        created = []
+
+        for assessment in assessments:
+            model = RiskAssessmentRecord(
+                id=str(assessment.assessment_id),
+                video_session_id=int(video_id),
+                source_type=source_type,
+                source_id=str(assessment.source_id),
+                risk_score=int(assessment.risk_score),
+                risk_level=str(assessment.risk_level),
+                contributing_factors=list(
+                    assessment.contributing_factors
+                ),
+                event_count=int(assessment.event_count),
+                event_types=list(assessment.event_types),
+                tracking_id=assessment.tracking_id,
+                reference_timestamp=float(reference_timestamp),
+            )
+            db.add(model)
+            created.append(model)
+
+        if created:
+            db.commit()
+
+        return created
+
+    @staticmethod
+    def list_correlated_incidents(
+        db: Session,
+        video_id: int,
+        limit: int = 500,
+    ) -> List[CorrelatedIncidentRecord]:
+
+        stmt = (
+            select(CorrelatedIncidentRecord)
+            .where(
+                CorrelatedIncidentRecord.video_session_id == int(video_id)
+            )
+            .order_by(
+                CorrelatedIncidentRecord.start_timestamp.asc()
+            )
+            .limit(limit)
+        )
+
+        return list(db.scalars(stmt).all())
+
+    @staticmethod
+    def list_risk_assessments(
+        db: Session,
+        video_id: int,
+        source_type: Optional[str] = None,
+        risk_level: Optional[str] = None,
+        limit: int = 500,
+    ) -> List[RiskAssessmentRecord]:
+
+        stmt = (
+            select(RiskAssessmentRecord)
+            .where(
+                RiskAssessmentRecord.video_session_id == int(video_id)
+            )
+            .order_by(
+                RiskAssessmentRecord.risk_score.desc()
+            )
+        )
+
+        if source_type:
+            stmt = stmt.where(
+                RiskAssessmentRecord.source_type == source_type
+            )
+
+        if risk_level:
+            stmt = stmt.where(
+                RiskAssessmentRecord.risk_level == risk_level.upper()
+            )
+
+        return list(db.scalars(stmt.limit(limit)).all())
+    
     @staticmethod
     def upsert_analysis_metrics(
         db: Session,

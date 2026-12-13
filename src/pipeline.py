@@ -19,6 +19,8 @@ from src.config import (
 from src.crowd_analyzer import CrowdAnalyzer, draw_crowd_hud
 from src.detector import DetectionItem, ObjectDetector
 from src.event_engine import IncidentEventEngine
+from src.incident_correlator import IncidentCorrelator
+from src.risk_assessor import IncidentRiskAssessor
 from src.evidence_manager import EvidenceManager
 from src.movement_analyzer import MovementAnalyzer
 from src.tracker import MultiObjectTracker, TrackedObject, draw_tracks
@@ -285,9 +287,81 @@ class VideoAnalysisPipeline:
             elapsed = max(0.001, time.perf_counter() - start_wall)
             avg_proc_fps = processed_frames / elapsed
 
+            # Persist original incident events.
+            events = event_engine.events
+
             VisionGuardRepository.create_events(
-                db, video_id, [ev.to_dict() for ev in event_engine.events]
+                db,
+                video_id,
+                [ev.to_dict() for ev in events],
             )
+
+            # Correlate related events involving the same tracked object.
+            correlator = IncidentCorrelator(window_seconds=10.0)
+
+            correlated_incidents = correlator.correlate(events)
+
+            if correlated_incidents:
+                VisionGuardRepository.create_correlated_incidents(
+                    db,
+                    video_id,
+                    correlated_incidents,
+                )
+
+            # Generate explainable risk assessments.
+            risk_assessor = IncidentRiskAssessor(
+                recency_window_seconds=30.0
+            )
+
+            individual_assessments = []
+            correlated_assessments = []
+
+            if events:
+                reference_timestamp = max(
+                    float(event.timestamp) for event in events
+                )
+
+                # Assess every original event, including untracked events.
+                individual_assessments = [
+                    risk_assessor.assess(
+                        event,
+                        reference_timestamp=reference_timestamp,
+                    )
+                    for event in events
+                ]
+
+                # Assess correlated incident groups separately.
+                correlated_assessments = [
+                    risk_assessor.assess(
+                        incident,
+                        reference_timestamp=reference_timestamp,
+                    )
+                    for incident in correlated_incidents
+                ]
+
+                if individual_assessments:
+                    VisionGuardRepository.create_risk_assessments(
+                        db,
+                        video_id,
+                        individual_assessments,
+                        source_type="event",
+                        reference_timestamp=reference_timestamp,
+                    )
+
+                if correlated_assessments:
+                    VisionGuardRepository.create_risk_assessments(
+                        db,
+                        video_id,
+                        correlated_assessments,
+                        source_type="correlated_incident",
+                        reference_timestamp=reference_timestamp,
+                    )
+
+            total_risk_assessments = (
+                len(individual_assessments)
+                + len(correlated_assessments)
+            )
+
             VisionGuardRepository.upsert_analysis_metrics(
                 db,
                 video_id,
@@ -323,6 +397,8 @@ class VideoAnalysisPipeline:
                 "unique_tracks": len(tracker.unique_track_ids),
                 "unique_people": len(tracker.unique_person_ids),
                 "total_events": len(event_engine.events),
+                "correlated_incidents": len(correlated_incidents),
+                "risk_assessments": total_risk_assessments,
                 "average_fps": round(avg_proc_fps, 2),
                 "processing_time": round(elapsed, 3),
                 "processed_video_path": str(processed_out_path) if processed_out_path else None,
