@@ -157,3 +157,37 @@ class VisionGuardApiClient:
 
     def get_event_evidence_bytes(self, event_id: str) -> bytes:
         return self._request("GET", f"/api/events/{event_id}/evidence")
+
+    def get_correlated_incidents(
+        self,
+        video_id: int,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve correlated incidents for a video session."""
+        return self._request(
+            "GET",
+            f"/api/videos/{video_id}/correlated-incidents",
+            params={"limit": limit},
+        )
+
+    def get_risk_assessments(
+        self,
+        video_id: int,
+        source_type: Optional[str] = None,
+        risk_level: Optional[str] = None,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve risk assessments with optional filters."""
+        params: Dict[str, Any] = {"limit": limit}
+
+        if source_type and source_type != "All":
+            params["source_type"] = source_type
+
+        if risk_level and risk_level != "All":
+            params["risk_level"] = risk_level
+
+        return self._request(
+            "GET",
+            f"/api/videos/{video_id}/risk-assessments",
+            params=params,
+        )
