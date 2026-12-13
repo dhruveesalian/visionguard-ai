@@ -216,3 +216,32 @@ def test_polygon_zone_entry_resets_after_tracking_loss_grace_expires():
     events = monitor.update([person], 1000, 500, 8.0)
     assert len(events) == 1
     assert len(monitor.events) == 2    
+
+
+def test_event_engine_rejects_negative_cooldown():
+    with pytest.raises(ValueError):
+        IncidentEventEngine(cooldown_seconds=-1.0)
+
+
+def test_event_engine_rejects_invalid_thresholds():
+    with pytest.raises(ValueError):
+        IncidentEventEngine(crowd_threshold=0)
+
+    with pytest.raises(ValueError):
+        IncidentEventEngine(unusual_speed_px_per_sec=-10.0)
+
+
+def test_event_engine_rejects_non_finite_timestamps():
+    engine = IncidentEventEngine(video_session_id=1)
+
+    with pytest.raises(ValueError):
+        engine.evaluate_frame(
+            timestamp=float("nan"),
+            zone_entries=[],
+        )
+
+    with pytest.raises(ValueError):
+        engine.evaluate_frame(
+            timestamp=float("inf"),
+            zone_entries=[],
+        )
