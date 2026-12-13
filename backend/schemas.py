@@ -142,3 +142,33 @@ class HealthOut(BaseModel):
     model_exists: bool
     device: str
     active_jobs: int
+
+
+class CorrelatedIncidentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    video_session_id: int
+    tracking_id: int
+    start_timestamp: float
+    end_timestamp: float
+    event_ids: List[str]
+    event_types: List[str]
+    created_at: datetime
+
+
+class RiskAssessmentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    video_session_id: int
+    source_type: str
+    source_id: str
+    risk_score: int
+    risk_level: str
+    contributing_factors: List[str]
+    event_count: int
+    event_types: List[str]
+    tracking_id: Optional[int] = None
+    reference_timestamp: float
+    created_at: datetime

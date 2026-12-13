@@ -150,6 +150,61 @@ def test_valid_upload_sample_and_full_pipeline_endpoints(api_client: TestClient,
     assert len(events) >= 1
     first_event_id = events[0]["id"]
 
+    # Verify correlated incidents endpoint
+    correlated_resp = api_client.get(
+        f"/api/videos/{video_id}/correlated-incidents"
+    )
+    assert correlated_resp.status_code == 200
+
+    correlated_incidents = correlated_resp.json()
+    assert isinstance(correlated_incidents, list)
+
+    # Verify risk assessments endpoint
+    risk_resp = api_client.get(
+        f"/api/videos/{video_id}/risk-assessments"
+    )
+    assert risk_resp.status_code == 200
+
+    risk_assessments = risk_resp.json()
+    assert len(risk_assessments) >= 1
+
+    first_assessment = risk_assessments[0]
+    assert 0 <= first_assessment["risk_score"] <= 100
+    assert first_assessment["risk_level"] in {
+        "LOW", "MODERATE", "HIGH", "CRITICAL"
+    }
+
+    # Verify source type filtering
+    event_risk_resp = api_client.get(
+        f"/api/videos/{video_id}/risk-assessments",
+        params={"source_type": "event"},
+    )
+    assert event_risk_resp.status_code == 200
+    assert all(
+        item["source_type"] == "event"
+        for item in event_risk_resp.json()
+    )
+
+    # Verify risk level filtering
+    filtered_risk_resp = api_client.get(
+        f"/api/videos/{video_id}/risk-assessments",
+        params={"risk_level": first_assessment["risk_level"]},
+    )
+    assert filtered_risk_resp.status_code == 200
+    assert all(
+        item["risk_level"] == first_assessment["risk_level"]
+        for item in filtered_risk_resp.json()
+    )
+
+    # Verify invalid video IDs return 404
+    assert api_client.get(
+        "/api/videos/999999/correlated-incidents"
+    ).status_code == 404
+
+    assert api_client.get(
+        "/api/videos/999999/risk-assessments"
+    ).status_code == 404
+
     ev_detail = api_client.get(f"/api/events/{first_event_id}")
     assert ev_detail.status_code == 200
     ev_img = api_client.get(f"/api/events/{first_event_id}/evidence")

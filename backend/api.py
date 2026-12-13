@@ -25,6 +25,8 @@ from backend.schemas import (
     SessionAnalyticsOut,
     VideoSessionOut,
     VideoStatusOut,
+    CorrelatedIncidentOut,
+    RiskAssessmentOut,
 )
 from backend.services import (
     get_shared_detector,
@@ -324,6 +326,77 @@ def get_event(event_id: str, db: Session = Depends(get_db)) -> EventOut:
         raise HTTPException(status_code=404, detail=f"Incident event '{event_id}' not found.")
     return EventOut.model_validate(ev)
 
+
+@app.get(
+    "/api/videos/{video_id}/correlated-incidents",
+    response_model=List[CorrelatedIncidentOut],
+    tags=["Incident Intelligence"],
+)
+def get_correlated_incidents(
+    video_id: int,
+    limit: int = Query(default=500, ge=1, le=2000),
+    db: Session = Depends(get_db),
+) -> List[CorrelatedIncidentOut]:
+    """Return correlated incidents for a video session."""
+    session = VisionGuardRepository.get_video_session(db, video_id)
+
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Video session {video_id} not found.",
+        )
+
+    incidents = VisionGuardRepository.list_correlated_incidents(
+        db,
+        video_id=video_id,
+        limit=limit,
+    )
+
+    return [
+        CorrelatedIncidentOut.model_validate(incident)
+        for incident in incidents
+    ]
+
+
+@app.get(
+    "/api/videos/{video_id}/risk-assessments",
+    response_model=List[RiskAssessmentOut],
+    tags=["Incident Intelligence"],
+)
+def get_risk_assessments(
+    video_id: int,
+    source_type: Optional[str] = Query(
+        default=None,
+        pattern="^(event|correlated_incident)$",
+    ),
+    risk_level: Optional[str] = Query(
+        default=None,
+        pattern="^(LOW|MODERATE|HIGH|CRITICAL)$",
+    ),
+    limit: int = Query(default=500, ge=1, le=2000),
+    db: Session = Depends(get_db),
+) -> List[RiskAssessmentOut]:
+    """Return risk assessments with optional source and risk-level filters."""
+    session = VisionGuardRepository.get_video_session(db, video_id)
+
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Video session {video_id} not found.",
+        )
+
+    assessments = VisionGuardRepository.list_risk_assessments(
+        db,
+        video_id=video_id,
+        source_type=source_type,
+        risk_level=risk_level,
+        limit=limit,
+    )
+
+    return [
+        RiskAssessmentOut.model_validate(assessment)
+        for assessment in assessments
+    ]
 
 @app.get("/api/events/{event_id}/evidence", tags=["Events"])
 def get_event_evidence(event_id: str, db: Session = Depends(get_db)) -> FileResponse:
